@@ -1,0 +1,32 @@
+require("dotenv").config();
+const express=require("express"),session=require("express-session"),PgSession=require("connect-pg-simple")(session);
+const {Pool}=require("pg"),bcrypt=require("bcryptjs"),helmet=require("helmet"),rateLimit=require("express-rate-limit"),path=require("path");
+const app=express(),prod=process.env.NODE_ENV==="production",port=process.env.PORT||3000;
+if(!process.env.DATABASE_URL)throw Error("DATABASE_URL required");
+if(!process.env.SESSION_SECRET||process.env.SESSION_SECRET.length<32)throw Error("SESSION_SECRET must be 32+ characters");
+const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.PGSSL==="true"?{rejectUnauthorized:true}:undefined});
+app.set("trust proxy",1);
+app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],scriptSrc:["'self'"],imgSrc:["'self'","data:"],connectSrc:["'self'"],objectSrc:["'none'"]}}}));
+app.use(express.json({limit:"20kb"}));app.use(express.urlencoded({extended:false,limit:"20kb"}));
+app.use(session({store:new PgSession({pool,tableName:"user_sessions",createTableIfMissing:true}),name:"jarvis.sid",secret:process.env.SESSION_SECRET,resave:false,saveUninitialized:false,cookie:{httpOnly:true,secure:prod,sameSite:"lax",maxAge:28800000}}));
+const limiter=rateLimit({windowMs:900000,limit:12,standardHeaders:true,legacyHeaders:false});
+app.use("/api",rateLimit({windowMs:60000,limit:90,standardHeaders:true,legacyHeaders:false}));
+async function init(){
+ await pool.query(`CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'user' CHECK(role IN('user','admin')),status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN('pending','approved','suspended')),created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()); CREATE TABLE IF NOT EXISTS announcements(id BIGSERIAL PRIMARY KEY,message TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT NOW()); CREATE TABLE IF NOT EXISTS audit_logs(id BIGSERIAL PRIMARY KEY,actor_id BIGINT REFERENCES users(id) ON DELETE SET NULL,action TEXT NOT NULL,target_id BIGINT,created_at TIMESTAMPTZ DEFAULT NOW());`);
+ if(process.env.ADMIN_EMAIL&&process.env.ADMIN_PASSWORD){let e=process.env.ADMIN_EMAIL.trim().toLowerCase(),r=await pool.query("SELECT id FROM users WHERE email=$1",[e]);if(!r.rowCount)await pool.query("INSERT INTO users(email,password_hash,role,status) VALUES($1,$2,'admin','approved')",[e,await bcrypt.hash(process.env.ADMIN_PASSWORD,12)]);}
+}
+const user=r=>({id:r.id,email:r.email,role:r.role,status:r.status,createdAt:r.created_at});
+function auth(q,s,n){if(!q.session.user)return s.status(401).json({error:"Please log in."});n();}
+function approved(q,s,n){if(!q.session.user)return s.status(401).json({error:"Please log in."});if(q.session.user.status!=="approved")return s.status(403).json({error:"Your account is awaiting approval or is suspended."});n();}
+function admin(q,s,n){if(!q.session.user||q.session.user.role!=="admin")return s.status(403).json({error:"Admin access required."});n();}
+app.post("/api/register",limiter,async(q,s,n)=>{try{let email=String(q.body.email||"").trim().toLowerCase(),pw=String(q.body.password||"");if(email.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return s.status(400).json({error:"Enter a valid email."});if(pw.length<12||pw.length>72)return s.status(400).json({error:"Password must be 12–72 characters."});await pool.query("INSERT INTO users(email,password_hash) VALUES($1,$2)",[email,await bcrypt.hash(pw,12)]);s.status(201).json({message:"Registration received. Admin approval is required before dashboard access."});}catch(e){if(e.code==="23505")return s.status(409).json({error:"Email already registered."});n(e);}});
+app.post("/api/login",limiter,async(q,s,n)=>{try{let e=String(q.body.email||"").trim().toLowerCase(),r=await pool.query("SELECT * FROM users WHERE email=$1",[e]),u=r.rows[0];if(!u||!(await bcrypt.compare(String(q.body.password||""),u.password_hash)))return s.status(401).json({error:"Incorrect email or password."});if(u.status==="suspended")return s.status(403).json({error:"Account suspended. Contact support."});q.session.regenerate(err=>{if(err)return n(err);q.session.user=user(u);q.session.save(er=>er?n(er):s.json({user:q.session.user}));});}catch(e){n(e);}});
+app.post("/api/logout",(q,s,n)=>auth(q,s,()=>q.session.destroy(e=>e?n(e):(s.clearCookie("jarvis.sid"),s.json({message:"Logged out."})))));
+app.get("/api/me",(q,s)=>auth(q,s,()=>s.json({user:q.session.user})));
+app.get("/api/dashboard",approved,async(q,s,n)=>{try{let r=await pool.query("SELECT message,created_at FROM announcements ORDER BY id DESC LIMIT 5");s.json({user:q.session.user,services:[{name:"Discord Bot Hosting",status:"Coming soon"},{name:"Minecraft Server Hosting",status:"Coming soon"}],announcements:r.rows});}catch(e){n(e);}});
+app.get("/api/admin/users",approved,admin,async(q,s,n)=>{try{let r=await pool.query("SELECT id,email,role,status,created_at FROM users ORDER BY created_at DESC LIMIT 300");s.json({users:r.rows.map(user)});}catch(e){n(e);}});
+app.post("/api/admin/users/:id/status",approved,admin,async(q,s,n)=>{try{let id=Number(q.params.id),st=q.body.status;if(!Number.isSafeInteger(id)||!["pending","approved","suspended"].includes(st))return s.status(400).json({error:"Invalid user/status."});if(String(q.session.user.id)===String(id))return s.status(400).json({error:"Cannot change your own status."});let r=await pool.query("UPDATE users SET status=$1 WHERE id=$2 RETURNING id,email,role,status,created_at",[st,id]);if(!r.rowCount)return s.status(404).json({error:"User not found."});await pool.query("INSERT INTO audit_logs(actor_id,action,target_id) VALUES($1,$2,$3)",[q.session.user.id,"user_status_"+st,id]);s.json({user:user(r.rows[0])});}catch(e){n(e);}});
+app.post("/api/admin/announcements",approved,admin,async(q,s,n)=>{try{let m=String(q.body.message||"").trim();if(!m||m.length>500)return s.status(400).json({error:"Message must be 1–500 characters."});await pool.query("INSERT INTO announcements(message) VALUES($1)",[m]);s.status(201).json({message:"Announcement published."});}catch(e){n(e);}});
+app.use(express.static(path.join(__dirname,"public")));app.get("*",(q,s)=>s.sendFile(path.join(__dirname,"public","index.html")));
+app.use((e,q,s,n)=>{console.error(e.message);s.status(500).json({error:"Server error. Try again."});});
+init().then(()=>app.listen(port,"0.0.0.0",()=>console.log("JARVIS HOST listening on "+port))).catch(e=>{console.error(e);process.exit(1);});
