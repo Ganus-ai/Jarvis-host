@@ -1,0 +1,23 @@
+JARVIS HOST DASHBOARD UPDATE
+
+Replace the existing project with this updated project ZIP, or overwrite only these files:
+- server.js
+- public/admin.html
+- public/dashboard.html
+- public/app.js
+- public/style.css
+
+These existing files are preserved unchanged:
+- public/index.html
+- public/login.html
+- public/register.html
+- package.json
+- .env.example
+- .gitignore
+
+The update adds an admin overview API and improves the admin/customer dashboard UI.
+Login and registration remain the existing database-backed flows. Admins are routed to admin.html after login; regular customers are routed to dashboard.html.
+
+After replacing files, redeploy/restart the Node.js app. No new npm package is required and no database migration is required for this dashboard update.
+
+LIMITATION: This is still a beta portal. It does not yet execute customer bots, accept bot uploads, provide terminal/console controls, or process payments.
